@@ -170,20 +170,26 @@ def wait_stable(path: Path, stable_seconds: float = 2.0, timeout: float = 30.0) 
     return False
 
 
-def process_running() -> bool:
+def process_running() -> bool | None:
     try:
         flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
         cp = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {GAME_EXE}"], capture_output=True, text=True, timeout=5, creationflags=flags)
+        if cp.returncode or not cp.stdout.strip():
+            return None
         return GAME_EXE.lower() in cp.stdout.lower()
-    except Exception:
-        return False
+    except (subprocess.SubprocessError, OSError, UnicodeError):
+        return None
 
 
-def copy_atomic(src: Path, dst: Path) -> None:
+def copy_atomic(src: Path, dst: Path, *, cancelled=None) -> bool:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".mhwsg_tmp")
     shutil.copy2(src, tmp)
+    if cancelled and cancelled():
+        tmp.unlink(missing_ok=True)
+        return False
     os.replace(tmp, dst)
+    return True
 
 
 def steam_candidates() -> list[Path]:
@@ -277,7 +283,7 @@ class SaveGuard:
             self.log(f"{self.app.t('created_snapshot')}: {folder}")
             return folder
 
-    def sync_backup_to_remote(self, backup_save: Path, remote_save: Path, reason: str) -> bool:
+    def sync_backup_to_remote(self, backup_save: Path, remote_save: Path, reason: str, *, cancelled=None) -> bool:
         with self.lock:
             if not backup_save.exists():
                 self.log(f"{self.app.t('backup_missing')}: {backup_save}")
@@ -286,8 +292,11 @@ class SaveGuard:
             if not wait_stable(backup_save):
                 self.log(self.app.t("unstable"))
                 return False
+            if cancelled and cancelled():
+                return False
             self.snapshot(backup_save, remote_save, f"before_sync_{reason}")
-            copy_atomic(backup_save, remote_save)
+            if not copy_atomic(backup_save, remote_save, cancelled=cancelled):
+                return False
             self.log(f"{self.app.t('synced')}: {reason}")
             return True
 
@@ -305,12 +314,12 @@ class App(tk.Tk):
         self.msgq: queue.Queue = queue.Queue()
         self.monitor_stop = threading.Event()
         self.monitor_thread: threading.Thread | None = None
-        self.was_running = process_running()
-        self.last_remote_hash: str | None = None
-        self.last_backup_mtime_ns: int | None = None
+        self.target_revision = 0
         self.users: dict[str, dict[str, str]] = {}
 
         self._init_vars()
+        for variable in (self.account_var, self.backup_var, self.remote_var):
+            variable.trace_add("write", self._target_changed)
         self.guard = SaveGuard(self)
         self._setup_style()
         self._apply_icon()
@@ -612,17 +621,19 @@ class App(tk.Tk):
         if ok:
             messagebox.showinfo(APP_NAME, self.t("sync_done"))
 
+    def _target_changed(self, *_):
+        # Invalidate in-flight work even if the user switches A -> B -> A.
+        self.target_revision += 1
+
     def toggle_monitor(self):
         if self.monitor_thread and self.monitor_thread.is_alive():
             self.monitor_stop.set()
-            self.monitor_thread = None
             self.monitor_button.configure(text=self.t("start_monitor"))
             self.monitor_label.configure(text=self.t("monitor_off"), foreground=DANGER)
             self.log(self.t("monitor_stop_req"))
             return
         self.save_config()
-        self.monitor_stop.clear()
-        self.was_running = process_running()
+        self.monitor_stop = threading.Event()
         self.monitor_thread = threading.Thread(target=self.monitor_loop, daemon=True)
         self.monitor_thread.start()
         self.monitor_button.configure(text=self.t("stop_monitor"))
@@ -630,45 +641,64 @@ class App(tk.Tk):
         self.log(self.t("monitor_started"))
 
     def monitor_loop(self):
-        while not self.monitor_stop.is_set():
+        stop = self.monitor_stop
+        target = None
+        while not stop.is_set():
             try:
+                revision = self.target_revision
                 running = process_running()
+                if running is None:
+                    # No reliable process observation. Never treat this as a game exit.
+                    stop.wait(3)
+                    continue
+                account = self.account_var.get()
                 backup = Path(self.backup_var.get())
                 remote = Path(self.remote_var.get())
-                if backup.exists():
+                def cancelled():
+                    return stop.is_set() or revision != self.target_revision
+
+                if cancelled():
+                    continue
+                current = (revision, account, backup, remote)
+                if current != target:
+                    target = current
+                    was_running = running
+                    last_remote_hash = None
+                    last_backup_mtime_ns = None
+                if backup.is_file():
                     mtime_ns = backup.stat().st_mtime_ns
-                    if self.last_backup_mtime_ns is None:
-                        self.last_backup_mtime_ns = mtime_ns
-                    elif mtime_ns != self.last_backup_mtime_ns:
-                        self.last_backup_mtime_ns = mtime_ns
+                    if last_backup_mtime_ns is None:
+                        last_backup_mtime_ns = mtime_ns
+                    elif mtime_ns != last_backup_mtime_ns:
+                        last_backup_mtime_ns = mtime_ns
                         self.msgq.put(("log", self.t("backup_changed")))
                         if self.sync_while_running_var.get():
-                            self.guard.sync_backup_to_remote(backup, remote, "backup_changed_while_running")
-                if self.was_running and not running:
+                            self.guard.sync_backup_to_remote(backup, remote, "backup_changed_while_running", cancelled=cancelled)
+                if was_running and not running:
                     self.msgq.put(("log", self.t("game_closed")))
                     if self.snapshot_on_close_var.get():
                         self.guard.snapshot(backup, remote, "game_closed")
-                    if self.sync_on_close_var.get() and backup.exists():
-                        if (not remote.exists()) or sha256(backup) != sha256(remote):
-                            self.guard.sync_backup_to_remote(backup, remote, "game_closed")
+                    if self.sync_on_close_var.get() and backup.is_file():
+                        if (not remote.is_file()) or sha256(backup) != sha256(remote):
+                            self.guard.sync_backup_to_remote(backup, remote, "game_closed", cancelled=cancelled)
                         else:
                             self.msgq.put(("log", self.t("backup_same")))
                     self.msgq.put(("status", None))
-                self.was_running = running
-                if (not running) and self.rollback_guard_var.get() and backup.exists() and remote.exists():
+                was_running = running
+                if (not running) and self.rollback_guard_var.get() and backup.is_file() and remote.is_file():
                     current_remote_hash = sha256(remote)
-                    if self.last_remote_hash is None:
-                        self.last_remote_hash = current_remote_hash
-                    elif current_remote_hash != self.last_remote_hash:
-                        self.last_remote_hash = current_remote_hash
+                    if last_remote_hash is None:
+                        last_remote_hash = current_remote_hash
+                    elif current_remote_hash != last_remote_hash:
+                        last_remote_hash = current_remote_hash
                         self.msgq.put(("log", self.t("remote_changed")))
                         if sha256(backup) != sha256(remote):
-                            self.guard.sync_backup_to_remote(backup, remote, "rollback_guard")
+                            self.guard.sync_backup_to_remote(backup, remote, "rollback_guard", cancelled=cancelled)
                         self.msgq.put(("status", None))
-                time.sleep(max(1, int(self.poll_var.get())))
+                stop.wait(max(1, int(self.poll_var.get())))
             except Exception as exc:
                 self.msgq.put(("log", f"{self.t('error_monitor')}: {exc}"))
-                time.sleep(3)
+                stop.wait(3)
         self.msgq.put(("log", self.t("monitor_stopped")))
 
     def refresh_status(self):
